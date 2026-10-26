@@ -35,6 +35,7 @@ use fatfs::{BufStream, FileSystem, FsOptions};
 use getopts::Options;
 use url::Url;
 use indicatif::{ProgressBar,ProgressStyle};
+use mbr::partition as mbr_partition;
 use partition::Partition;
 use regex::Regex;
 
@@ -60,6 +61,47 @@ fn flag_error(program: &str, opts: Options, error: &str) {
 	print_usage(&program, opts);
 }
 
+/// Size of a disk sector. Haiku ARM/ARM64 MMC images use 512-byte sectors.
+const SECTOR_SIZE: u64 = 512;
+
+/// Check that a raw firmware write does not overwrite the MBR or a partition.
+///
+/// Raw firmware blobs belong in the unpartitioned space before the first
+/// partition. Writing one into the MBR or a partition corrupts the image, so
+/// reject the write before opening the target for modification.
+fn validate_raw_range(partitions: &[mbr_partition::Partition], offset: u64, length: u64)
+	-> Result<(), String> {
+	if length == 0 {
+		return Ok(());
+	}
+
+	let end = offset.checked_add(length)
+		.ok_or_else(|| format!("raw write at offset {} is too large", offset))?;
+
+	// Sector 0 holds the MBR, including the partition table and boot signature.
+	if offset < SECTOR_SIZE {
+		return Err(format!(
+			"raw write at offset {} ({} bytes) overlaps the MBR",
+			offset, length));
+	}
+
+	for (i, partition) in partitions.iter().enumerate() {
+		if partition.p_size == 0 {
+			continue;
+		}
+		let start = partition.p_lba as u64 * SECTOR_SIZE;
+		let p_end = start + partition.p_size as u64 * SECTOR_SIZE;
+		if offset < p_end && end > start {
+			return Err(format!(
+				"raw write at offset {} ({} bytes) overlaps partition {} \
+				 (offset {}..{}, type 0x{:02x})",
+				offset, length, i + 1, start, p_end, partition.p_type));
+		}
+	}
+
+	Ok(())
+}
+
 /// Write files which have an offset to the target block device / image
 fn write_files(board: boards::Board, disk: PathBuf, steps: u32)
 	-> Result<u32, Box<dyn Error>> {
@@ -76,7 +118,9 @@ fn write_files(board: boards::Board, disk: PathBuf, steps: u32)
 	bar.set_prefix(format!("[{}/{}] Provisioning block device...", steps - 1, steps));
 	let raw_re = Regex::new(r"^(\d+),(.+)$").unwrap();
 
-	let mut output_fh = OpenOptions::new().read(true).write(true).open(disk)?;
+	// Download the raw files first so that every write range can be validated
+	// before the target image is modified.
+	let mut raw_files: Vec<(String, u64, Vec<u8>)> = Vec::new();
 	for i in board.files {
 		if !raw_re.is_match(i.as_str()) {
 			// This is not raw file which goes directly on the image. Skip it.
@@ -91,7 +135,7 @@ fn write_files(board: boards::Board, disk: PathBuf, steps: u32)
 			}
 		};
 		let url = Url::parse(&matches[2])?;
-		let offset = &matches[1].parse::<u64>().unwrap();
+		let offset = matches[1].parse::<u64>()?;
 
 		let filename = match url.path_segments() {
 			Some(x) => x.last().unwrap(),
@@ -117,13 +161,31 @@ fn write_files(board: boards::Board, disk: PathBuf, steps: u32)
 			transfer.perform()?;
 		}
 
+		raw_files.push((filename.to_string(), offset, buffer));
+	}
+
+	// Reject blobs which would overwrite the MBR or any partition. This catches
+	// images which don't reserve space for the board's boot blobs, as well as
+	// manifest offsets expressed in the wrong units.
+	if !raw_files.is_empty() {
+		let partitions = mbr_partition::read_partitions(disk.clone())?;
+		bar.set_message("Validating firmware offsets...");
+		for (filename, offset, data) in &raw_files {
+			if let Err(e) = validate_raw_range(&partitions, *offset, data.len() as u64) {
+				return Err(From::from(format!("Refusing to write {}: {}", filename, e)));
+			}
+		}
+	}
+
+	let mut output_fh = OpenOptions::new().read(true).write(true).open(disk)?;
+	for (filename, offset, data) in raw_files {
 		bar.set_message(format!("Writing: {}", filename));
 		bar.inc(1);
 
 		// Jump to specified offset in file
-		output_fh.seek(SeekFrom::Start(*offset))?;
+		output_fh.seek(SeekFrom::Start(offset))?;
 		// Write the raw file to the block device.
-		io::copy(&mut &buffer[..], &mut output_fh)?;
+		io::copy(&mut &data[..], &mut output_fh)?;
 	}
 	output_fh.sync_data()?;
 
@@ -347,4 +409,49 @@ fn main() {
 	};
     */
 	println!("Success! {} is ready to boot on the {}! Enjoy Haiku!", output_file.display(), board.name);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn partition(p_lba: u32, p_size: u32, p_type: u8) -> mbr_partition::Partition {
+		mbr_partition::Partition {
+			p_status: 0,
+			p_cyl_begin: 0,
+			p_head_begin: 0,
+			p_sect_begin: 0,
+			p_type,
+			p_cyl_end: 0,
+			p_head_end: 0,
+			p_sect_end: 0,
+			p_lba,
+			p_size,
+		}
+	}
+
+	#[test]
+	fn raw_write_inside_partition_is_rejected() {
+		let partitions = [partition(4, 65536, 0xef)];
+		assert!(validate_raw_range(&partitions, 8192, 1024).is_err());
+	}
+
+	#[test]
+	fn raw_write_over_mbr_is_rejected() {
+		let partitions = [partition(4, 65536, 0xef)];
+		assert!(validate_raw_range(&partitions, 1, 15616).is_err());
+	}
+
+	#[test]
+	fn raw_write_before_partition_is_allowed() {
+		let partitions = [partition(8192, 65536, 0xef)];
+		assert!(validate_raw_range(&partitions, 8192, 512 * 1024).is_ok());
+	}
+
+	#[test]
+	fn raw_write_straddling_partition_is_rejected() {
+		let partitions = [partition(8192, 65536, 0xef)];
+		let offset = 8192 * SECTOR_SIZE - 100;
+		assert!(validate_raw_range(&partitions, offset, 200).is_err());
+	}
 }
