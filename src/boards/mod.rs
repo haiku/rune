@@ -69,6 +69,10 @@ fn get_boards_remote(uri: String) -> Result<Vec<Board>, Box<dyn Error>> {
 		})?;
 		transfer.perform()?;
 	}
+	let status = curl.response_code()?;
+	if !(200..300).contains(&status) {
+		return Err(From::from(format!("Error downloading {}: HTTP {}", uri, status)));
+	}
 	let content = String::from_utf8_lossy(&buffer);
 	let results: Vec<Board> = serde_json::from_str(&content)?;
 	return Ok(results);

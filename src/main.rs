@@ -102,6 +102,39 @@ fn validate_raw_range(partitions: &[mbr_partition::Partition], offset: u64, leng
 	Ok(())
 }
 
+/// Return an error unless `status` is a 2xx HTTP response.
+///
+/// curl reports status 0 for non-HTTP schemes such as file://, so only enforce
+/// this for HTTP(S) URLs.
+fn check_http_status(url: &Url, status: u32) -> Result<(), Box<dyn Error>> {
+	if matches!(url.scheme(), "http" | "https") && !(200..300).contains(&status) {
+		return Err(From::from(format!("Error downloading {}: HTTP {}", url, status)));
+	}
+	Ok(())
+}
+
+/// Download a URL into memory, rejecting non-success HTTP responses.
+///
+/// Without this check curl happily hands back the body of a 404/500 response,
+/// which rune would otherwise write into the target image as if it were a
+/// boot loader.
+fn download(url: &Url) -> Result<Vec<u8>, Box<dyn Error>> {
+	let mut buffer = Vec::new();
+	let mut curl = Easy::new();
+	curl.url(url.as_str())?;
+	curl.follow_location(true)?;
+	{
+		let mut transfer = curl.transfer();
+		transfer.write_function(|new_data| {
+			buffer.extend_from_slice(new_data);
+			Ok(new_data.len())
+		})?;
+		transfer.perform()?;
+	}
+	check_http_status(url, curl.response_code()?)?;
+	Ok(buffer)
+}
+
 /// Write files which have an offset to the target block device / image
 fn write_files(board: boards::Board, disk: PathBuf, steps: u32)
 	-> Result<u32, Box<dyn Error>> {
@@ -148,18 +181,7 @@ fn write_files(board: boards::Board, disk: PathBuf, steps: u32)
 		//println!("  GET {} {:?} to write at {}", url, filename, offset);
 
 		// Download file per manifest
-		let mut buffer = Vec::new();
-		let mut curl = Easy::new();
-		curl.url(url.as_str())?;
-		curl.follow_location(true)?;
-		{
-			let mut transfer = curl.transfer();
-			transfer.write_function(|new_data| {
-				buffer.extend_from_slice(new_data);
-				Ok(new_data.len())
-			})?;
-			transfer.perform()?;
-		}
+		let buffer = download(&url)?;
 
 		raw_files.push((filename.to_string(), offset, buffer));
 	}
@@ -232,18 +254,7 @@ fn place_files(board: boards::Board, target_fs: &mut fatfs::FileSystem, steps: u
 		//println!("  GET {} {:?}", url, filename);
 
 		// Download file per manifest
-		let mut buffer = Vec::new();
-		let mut curl = Easy::new();
-		curl.url(url.as_str())?;
-		curl.follow_location(true)?;
-		{
-			let mut transfer = curl.transfer();
-			transfer.write_function(|new_data| {
-				buffer.extend_from_slice(new_data);
-				Ok(new_data.len())
-			})?;
-			transfer.perform()?;
-		}
+		let buffer = download(&url)?;
 
 		bar.set_message(format!("Writing: {}", filename));
 		bar.inc(1);
@@ -453,5 +464,17 @@ mod tests {
 		let partitions = [partition(8192, 65536, 0xef)];
 		let offset = 8192 * SECTOR_SIZE - 100;
 		assert!(validate_raw_range(&partitions, offset, 200).is_err());
+	}
+
+	#[test]
+	fn http_error_status_is_rejected() {
+		let url = Url::parse("https://example.com/firmware.bin").unwrap();
+		assert!(check_http_status(&url, 404).is_err());
+		assert!(check_http_status(&url, 500).is_err());
+		assert!(check_http_status(&url, 200).is_ok());
+
+		// curl reports 0 for non-HTTP transfers.
+		let file = Url::parse("file:///tmp/firmware.bin").unwrap();
+		assert!(check_http_status(&file, 0).is_ok());
 	}
 }
